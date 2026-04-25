@@ -1,0 +1,78 @@
+name: owner-update
+
+# Stub owner-update workflow for the satsforcompute marketplace.
+#
+# Dispatched by the satsforcompute bot after a customer-deploy claim's
+# boot-agent.yml has populated agent_hostname on the manifest. The
+# production version POSTs to the dd-agent's /owner endpoint to set
+# agent_owner = customer_owner; this stub just calls back into the bot
+# to flip state to `active`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      claim_id:
+        description: "Sats for Compute claim_id"
+        required: true
+        type: string
+      agent_host:
+        description: "Public hostname of the dd-agent"
+        required: true
+        type: string
+      agent_owner:
+        description: "GitHub user/org to bind as agent_owner"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  owner-update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Echo inputs
+        run: |
+          echo "claim_id=${{ inputs.claim_id }}"
+          echo "agent_host=${{ inputs.agent_host }}"
+          echo "agent_owner=${{ inputs.agent_owner }}"
+
+      - name: Pretend-set agent_owner on the agent
+        run: |
+          echo "would POST https://${{ inputs.agent_host }}/owner"
+          echo "  body: {\"agent_owner\": \"${{ inputs.agent_owner }}\"}"
+          echo "stub: skipping"
+
+      - name: Flip claim state to active
+        env:
+          BOT_URL: ${{ vars.BOT_URL }}
+          BOT_TOKEN: ${{ secrets.BOT_TOOL_API_TOKEN }}
+          STATE_REPO: ${{ vars.STATE_REPO }}
+          STATE_GITHUB_TOKEN: ${{ secrets.STATE_GITHUB_TOKEN }}
+          CLAIM_ID: ${{ inputs.claim_id }}
+        run: |
+          set -euo pipefail
+          ISSUE_JSON=$(curl -fsSL \
+            -H "Authorization: Bearer ${STATE_GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/search/issues?q=repo:${STATE_REPO}+in:title+${CLAIM_ID}+is:issue+is:open")
+          ISSUE_NUMBER=$(echo "$ISSUE_JSON" | jq -r '.items[0].number // empty')
+          if [ -z "$ISSUE_NUMBER" ]; then
+            echo "::error::no open issue found for claim_id=${CLAIM_ID}"
+            exit 1
+          fi
+
+          CLAIM=$(curl -fsSL \
+            -H "Authorization: Bearer ${BOT_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"issue_number\": ${ISSUE_NUMBER}}" \
+            "${BOT_URL}/tools/claim.load" | jq '.claim')
+
+          NEW_CLAIM=$(echo "$CLAIM" | jq '.state = "active"')
+
+          curl -fsSL \
+            -H "Authorization: Bearer ${BOT_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -n --argjson claim "$NEW_CLAIM" --argjson n "${ISSUE_NUMBER}" \
+              '{issue_number: $n, claim: $claim, event_note: "owner-update.yml stub: agent_owner bound, claim is active"}')" \
+            "${BOT_URL}/tools/claim.update"

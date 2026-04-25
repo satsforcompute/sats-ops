@@ -1,0 +1,108 @@
+name: boot-agent
+
+# Stub boot-agent workflow for the satsforcompute marketplace.
+#
+# Dispatched by the satsforcompute bot when a paid claim transitions
+# `active` (no agent yet). Production operators replace this body with
+# actual cloud provisioning — this stub just echoes inputs and writes
+# fake agent_id/agent_hostname back via claim.update so the state
+# machine drives end-to-end.
+
+on:
+  workflow_dispatch:
+    inputs:
+      claim_id:
+        description: "Sats for Compute claim_id (the manifest's primary key)"
+        required: true
+        type: string
+      mode:
+        description: "Claim mode: customer_deploy or confidential"
+        required: true
+        type: string
+      customer_owner:
+        description: "GitHub user/org to grant /deploy authority on (customer_deploy mode)"
+        required: false
+        type: string
+        default: ""
+      workload_repo:
+        description: "Public GitHub repo holding workload.json (confidential mode)"
+        required: false
+        type: string
+        default: ""
+      workload_ref:
+        description: "Git ref inside workload_repo (confidential mode)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  boot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Echo inputs
+        run: |
+          echo "claim_id=${{ inputs.claim_id }}"
+          echo "mode=${{ inputs.mode }}"
+          echo "customer_owner=${{ inputs.customer_owner }}"
+          echo "workload_repo=${{ inputs.workload_repo }}"
+          echo "workload_ref=${{ inputs.workload_ref }}"
+
+      - name: Pretend-provision a dd-agent
+        id: provision
+        run: |
+          # Stub: derive a deterministic fake agent_id from the claim_id
+          # so a re-dispatch of the same claim returns the same agent
+          # (idempotency contract — see OPS_REPO.md).
+          AGENT_ID="dd-agent-stub-$(echo -n "${{ inputs.claim_id }}" | sha1sum | cut -c1-8)"
+          AGENT_HOST="${AGENT_ID}.devopsdefender.com"
+          echo "agent_id=${AGENT_ID}" >> "$GITHUB_OUTPUT"
+          echo "agent_hostname=${AGENT_HOST}" >> "$GITHUB_OUTPUT"
+          echo "would provision: ${AGENT_ID} @ ${AGENT_HOST}"
+
+      - name: Report agent fields back to the bot
+        env:
+          BOT_URL: ${{ vars.BOT_URL }}
+          BOT_TOKEN: ${{ secrets.BOT_TOOL_API_TOKEN }}
+          STATE_REPO: ${{ vars.STATE_REPO }}
+          STATE_GITHUB_TOKEN: ${{ secrets.STATE_GITHUB_TOKEN }}
+          CLAIM_ID: ${{ inputs.claim_id }}
+          AGENT_ID: ${{ steps.provision.outputs.agent_id }}
+          AGENT_HOST: ${{ steps.provision.outputs.agent_hostname }}
+        run: |
+          set -euo pipefail
+          # Find the claim's issue number by searching the state repo
+          # for an issue whose title contains the claim_id. The bot
+          # opens issues titled `claim <claim_id>`.
+          ISSUE_JSON=$(curl -fsSL \
+            -H "Authorization: Bearer ${STATE_GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/search/issues?q=repo:${STATE_REPO}+in:title+${CLAIM_ID}+is:issue+is:open")
+          ISSUE_NUMBER=$(echo "$ISSUE_JSON" | jq -r '.items[0].number // empty')
+          if [ -z "$ISSUE_NUMBER" ]; then
+            echo "::error::no open issue found for claim_id=${CLAIM_ID}"
+            exit 1
+          fi
+
+          # Pull the current claim manifest so we can patch in agent_id +
+          # agent_hostname while preserving everything else. claim.update
+          # requires the full manifest, not a partial.
+          CLAIM=$(curl -fsSL \
+            -H "Authorization: Bearer ${BOT_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"issue_number\": ${ISSUE_NUMBER}}" \
+            "${BOT_URL}/tools/claim.load" | jq '.claim')
+
+          NEW_CLAIM=$(echo "$CLAIM" | jq \
+            --arg agent_id "$AGENT_ID" \
+            --arg agent_host "$AGENT_HOST" \
+            '.agent_id = $agent_id | .agent_hostname = $agent_host')
+
+          curl -fsSL \
+            -H "Authorization: Bearer ${BOT_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -n --argjson claim "$NEW_CLAIM" --argjson n "${ISSUE_NUMBER}" \
+              '{issue_number: $n, claim: $claim, event_note: "boot-agent.yml stub: agent provisioned"}')" \
+            "${BOT_URL}/tools/claim.update"
